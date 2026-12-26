@@ -31,3 +31,4 @@ next-env.d.ts
 
 # Notes for my own tools
 CLAUDE.md
+!.env.example

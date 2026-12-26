@@ -4,11 +4,11 @@
 
 The website of Yuvenza, the student youth club of Chennai Institute of Technology. People find an event, pay, and get a QR pass. The club runs the rest from an admin panel.
 
-![Next.js 15](https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white) ![Supabase](https://img.shields.io/badge/Supabase-Postgres_+_RLS-3FCF8E?logo=supabase&logoColor=white) ![Razorpay](https://img.shields.io/badge/Razorpay-payments-0C2451?logo=razorpay&logoColor=white) ![Vercel](https://img.shields.io/badge/live_on-Vercel-000000?logo=vercel&logoColor=white)
+[![CI](https://github.com/Maestro2903/YUVENZA26/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Maestro2903/YUVENZA26/actions/workflows/ci.yml) ![Next.js 15](https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs&logoColor=white) ![React 19](https://img.shields.io/badge/React-19-20232a?logo=react) ![TypeScript strict](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white) ![Supabase](https://img.shields.io/badge/Supabase-Postgres_+_RLS-1f6f4f?logo=supabase&logoColor=white) ![Razorpay](https://img.shields.io/badge/Razorpay-REST-0C2451?logo=razorpay&logoColor=white)
 
 [**yuvenza26.vercel.app**](https://yuvenza26.vercel.app)
 
-[Quick start](#quick-start-zero-configuration) · [Setup](#setup-step-by-step) · [Admin panel](#admin-panel-sections) · [Security](#security-model-summary) · [Troubleshooting](#troubleshooting)
+[Architecture](#architecture) · [Quick start](#quick-start) · [Structure](#project-structure) · [Security](#security) · [Deploy](#deployment) · [Docs](#docs)
 
 </div>
 
@@ -23,149 +23,185 @@ The website of Yuvenza, the student youth club of Chennai Institute of Technolog
 
 <p align="center"><img src="docs/screenshots/phone.webp" width="88%" alt="Home, events and registration on a phone" /></p>
 
-## What it does
+## Features
 
-- **Events:** a page for each, with rules, venue and a live count of slots left
-- **Registration:** Google sign-in for `@citchennai.net` accounts, checked in the database too, then Razorpay checkout
-- **Entry passes:** a signed QR code that can't be forged, a PDF ticket, and an email with the QR in it
-- **At the gate:** staff scan passes with a phone camera, event by event
-- **Admin panel:** content, media, orders, refunds, free passes, CSV exports, and a role for each person
+- **Events** with their own pages, rules, venue and a live count of slots left
+- **Google sign-in** limited to one college domain, checked by the app and again by the database
+- **Checkout** through Razorpay, with clash checks (two events at the same time) and one pass per person per event
+- **Entry passes**: a signed QR code, a PDF ticket and an email
+- **Gate scanner** in the browser, with check-in per event and an undo
+- **Admin panel**: content, media, orders, refunds, free passes, CSV exports, custom roles
+- **Runs with no setup**: without keys it shows built-in content and a labelled demo checkout
 
-What the club raises goes to blind school visits, a girl child home, poverty and Braille awareness, and youth mentoring.
+## Architecture
 
-## Tech stack & dependencies
+```mermaid
+flowchart TB
+  visitor([Visitor]) --> site
+  staff([Organiser / gate staff]) --> mw
 
-| Layer | Technology | Used for |
-| --- | --- | --- |
-| Framework | **Next.js 15** (App Router) + **React 19** + **TypeScript** (strict) | Everything; two root layouts split the public site and admin panel |
-| Database / Auth / Storage | **Supabase** (`@supabase/supabase-js`, `@supabase/ssr`) | Postgres + RLS, Google OAuth + email/password auth, image storage, Realtime slot streaming |
-| Payments | **Razorpay** (REST API, no SDK) | Order creation, signature verification, refunds, webhooks |
-| Email | **Nodemailer + Gmail** on a Google Cloud Function | Confirmation emails (`google-cloud/email-function/`) |
-| QR | `qrcode` (generate), `jsqr` (camera-decode fallback) | Entry passes + the admin gate scanner |
-| PDF | `jspdf` (loaded on demand in the browser) | "Download ticket (PDF)" |
-| Observability | `@vercel/analytics`, `@vercel/speed-insights`, `@vercel/otel` + `@opentelemetry/api` | Page analytics, Core Web Vitals, tracing, structured error logs |
-| Testing / Lint | `vitest`, `eslint` 9 (flat config) | 67 unit tests over the money/security-critical pure logic |
+  subgraph vercel["Next.js 15 on Vercel"]
+    site["Public site<br/>app/(site)"]
+    mw["middleware.ts<br/>admin session check"] --> panel["Admin panel<br/>app/(admin)"]
+    api["Route handlers<br/>checkout · verify · ticket · webhook"]
+    actions["Server actions<br/>permission checked"]
+    site --> api
+    panel --> actions
+  end
 
-Runtime requirement: **Node 18+** (developed on Node 22). One external CDN is used at payment time only: Razorpay's `checkout.js`.
+  subgraph supabase["Supabase"]
+    auth["Auth<br/>Google and email"]
+    db[("Postgres<br/>RLS and triggers")]
+    rt["Realtime<br/>slot counts"]
+    files["Storage<br/>images"]
+    db --> rt
+  end
 
----
+  site <--> auth
+  mw --> auth
+  api --> db
+  actions --> db
+  actions --> files
+  rt -. websocket .-> site
+  api <--> rzp["Razorpay"]
+  rzp -. webhook .-> api
+  api --> mail["Email service<br/>Nodemailer, on Render or Cloud Functions"]
+```
 
-## Quick start (zero configuration)
+It is one codebase with two root layouts, so the public site and the admin panel share no CSS. `DEPLOY_TARGET` can also split them into two Vercel projects.
+
+### Buying a pass
+
+```mermaid
+sequenceDiagram
+  actor V as Visitor
+  participant A as Next.js API
+  participant D as Postgres
+  participant R as Razorpay
+  participant M as Email service
+
+  V->>A: POST /api/checkout (event slugs)
+  A->>D: prices, slots left, passes already held
+  Note over A: The total is worked out here.<br/>An amount sent by the browser is ignored.
+  A->>D: save order (created)
+  A->>R: create order
+  A-->>V: Razorpay order id
+  V->>R: pays
+  par Browser comes back
+    V->>A: POST /api/checkout/verify
+    A->>A: check the HMAC signature
+  and Razorpay calls
+    R->>A: webhook payment.captured
+    A->>A: check the webhook signature
+  end
+  A->>D: order paid, payment upserted by its id
+  D->>D: trigger updates the slot count
+  A->>M: send the pass, once
+  V->>A: GET /api/ticket/:orderId
+  A-->>V: signed QR
+```
+
+Either path can finish an order, in any order, and both can run twice. If someone closes the tab after paying, the webhook still completes it. The email is claimed in a single database update, so only one is sent.
+
+### Data model
+
+```mermaid
+erDiagram
+  orders ||--o{ payments : "paid by"
+  orders ||--o{ order_checkins : "scanned at"
+  orders }o--o{ events : "event_slugs"
+  events ||--|| event_registrations : "live count"
+  roles ||--o{ profiles : "has"
+  roles ||--o{ role_permissions : "grants"
+  permissions ||--o{ role_permissions : ""
+
+  orders {
+    uuid id
+    uuid user_id
+    text status
+    int amount "paise"
+    text_array event_slugs
+    text razorpay_order_id
+  }
+  payments {
+    text razorpay_payment_id "unique"
+    text status
+    int amount
+  }
+  events {
+    text slug
+    int price
+    int capacity
+    date event_date
+    text venue
+  }
+  order_checkins {
+    uuid order_id
+    text event_slug "one scan each"
+    uuid scanned_by
+  }
+  event_registrations {
+    text event_slug
+    int registered
+  }
+```
+
+Site content (`site_content`, `case_studies`, `media`, `site_settings`) and encrypted keys (`app_secrets`) sit beside these. All 14 tables have row-level security.
+
+## Tech stack
+
+| | |
+|---|---|
+| App | Next.js 15 (App Router), React 19, TypeScript in strict mode |
+| Data, auth, files | Supabase: Postgres, Auth, Realtime, Storage |
+| Payments | Razorpay's REST API, no SDK |
+| Email | Nodemailer and Gmail, in its own small service |
+| Passes | `qrcode` to draw, `jsqr` to read, `jspdf` for the ticket |
+| Monitoring | Vercel Analytics, Speed Insights, OpenTelemetry |
+| Tests | Vitest: 67 tests on money, passes, roles and clashes |
+
+## Quick start
 
 ```bash
+git clone https://github.com/Maestro2903/YUVENZA26.git
+cd YUVENZA26
 npm install
 npm run dev        # http://localhost:3000
 ```
 
-**The site runs with no env vars at all**: it serves the built-in fallback content (`lib/content/fallback.ts`), checkout runs in a clearly-labelled demo mode, and `/admin` shows a setup notice. Every feature below is opt-in via configuration.
-
-All commands:
-
-```bash
-npm run dev        # dev server
-npm run build      # production build (must stay green)
-npm start          # serve the production build
-npm run lint       # eslint
-npm run typecheck  # tsc --noEmit
-npm test           # vitest
-node scripts/email-demo.mjs   # render the email template -> HTML + PDF in ~/Downloads
-```
-
-> Only run one Next process at a time. A stray `next dev` and a `next start` will fight over `.next` and serve stale chunks (`ChunkLoadError`). If that happens: stop every Next process, `rm -rf .next`, rebuild, hard refresh.
-
----
-
-## Every key you need
-
-Copy the template and fill it in as you complete the setup steps:
+That is enough to look around. For real sign-ins, payments and the admin panel, copy the settings file and follow [the setup guide](docs/GETTING-STARTED.md):
 
 ```bash
 cp .env.example .env.local
 ```
 
-| Variable | Required for | Where to get it | Notes |
-| --- | --- | --- | --- |
-| `NEXT_PUBLIC_SITE_URL` | correct OG/share URLs | you choose | `http://localhost:3000` locally, your domain in prod |
-| `NEXT_PUBLIC_SUPABASE_URL` | everything backend | Supabase → Project Settings → API | safe to expose |
-| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | browser + server reads | Supabase → Project Settings → **API Keys** | new-style `sb_publishable_…`; the legacy `NEXT_PUBLIC_SUPABASE_ANON_KEY` also works. Safe to expose - RLS applies |
-| `SUPABASE_SECRET_KEY` | admin features, payments, tickets | same page → **Secret keys** (`sb_secret_…`) | **SERVER-ONLY. Bypasses RLS. Never `NEXT_PUBLIC_`, never committed.** Legacy name `SUPABASE_SERVICE_ROLE_KEY` also works |
-| `APP_ENCRYPTION_KEY` | Razorpay credential storage **and** QR pass signing | generate: `openssl rand -base64 32` | server-only, 32 bytes. Rotating it invalidates stored credentials (re-enter them) and re-issues passes automatically. **Must be identical on every deployment** |
-| `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` | optional | Razorpay dashboard → API Keys | env **fallback** only - the admin panel stores keys encrypted in the DB and those win |
-| `RAZORPAY_WEBHOOK_SECRET` | optional | you choose; set the same string in the Razorpay webhook | can also be stored via the admin panel |
-| `EMAIL_FUNCTION_URL` / `EMAIL_FUNCTION_SECRET` | confirmation emails | printed when you deploy `google-cloud/email-function` | unset = emails silently skipped, nothing breaks |
-| `DEPLOY_TARGET` | split hosting only | `site` or `admin` | leave unset locally; see "Two Vercel projects" below |
+| Command | |
+|---|---|
+| `npm run dev` | Development server |
+| `npm run build`, `npm start` | Production build, and serve it |
+| `npm run lint`, `npm run typecheck`, `npm test` | The checks CI runs |
+| `node scripts/email-demo.mjs` | Preview the confirmation email |
 
-On **Vercel**: Project → Settings → Environment Variables (Production + Preview), then redeploy. `DEPLOY_TARGET` must be present at **build** time.
+## Project structure
 
----
-
-## Setup, step by step
-
-### 1. Supabase (database, auth, storage) - ~10 minutes
-
-1. Create a project at [supabase.com](https://supabase.com).
-   *Pick a region near your users* (e.g. `ap-south-1` Mumbai for Chennai) - every admin action pays the round trip.
-2. **Apply the schema**: SQL Editor → paste **`supabase/apply_all.sql`** → Run.
-   (That file = migrations `0001`–`0007` + seed. On an existing database run only the numbered `supabase/migrations/000N_*.sql` files you haven't applied yet, in order.)
-3. Copy the URL + publishable key + secret key into `.env.local`.
-4. **Create your super admin**: Dashboard → Authentication → Users → Add user (email + password, auto-confirm), then in the SQL editor:
-   ```sql
-   select public.promote_to_super_admin('you@example.com');
-   ```
-5. Sign in at `/admin/login`. Invite everyone else from **Admin → Users** - no more SQL needed.
-6. Recommended: Authentication → Sign In / Providers → **disable public email sign-ups** (admins are created from the panel; visitors use Google).
-
-What the migrations create: 13 RLS-protected tables (content, events, orders, payments, per-event check-ins, live slot counters, encrypted secrets), a public `media` storage bucket (10 MB, images only), Realtime streaming on slot counters, and defense-in-depth triggers (publish permission, role-escalation guard, Google domain restriction, slot counting). Details: [docs/SETUP.md](docs/SETUP.md).
-
-### 2. Google sign-in for visitors - ~10 minutes
-
-1. [Google Cloud Console](https://console.cloud.google.com) → OAuth consent screen (External, publish) → Credentials → **OAuth client ID** (Web application):
-   - Authorized JavaScript origins: `https://<your-domain>` and `http://localhost:3000`
-   - Authorized redirect URI: `https://<project-ref>.supabase.co/auth/v1/callback`
-2. Supabase Dashboard → Authentication → Sign In / Providers → **Google** → enable, paste Client ID + secret.
-3. Done - the domain restriction (`@citchennai.net`) is already enforced by a database trigger and is editable in **Admin → Settings → Registration** (`*` allows any domain).
-
-### 3. Razorpay payments - ~5 minutes
-
-1. Razorpay dashboard → API Keys (start with `rzp_test_…`).
-2. Enter key id + key secret in **Admin → Settings → Razorpay payments**. They are AES-256-GCM encrypted with `APP_ENCRYPTION_KEY` and never return to any browser.
-3. Webhook: Razorpay dashboard → Webhooks → Add:
-   - URL `https://<your-site>/api/webhooks/razorpay`
-   - Events: `payment.captured`, `payment.failed`, `payment.refunded`, `order.paid`
-   - Secret: any strong string → save the same value in the admin panel.
-4. No keys configured = demo mode (registrations recorded, clearly labelled, no charge).
-
-### 4. Confirmation emails - ~10 minutes, free tier
-
-1. Gmail account → enable 2FA → create an **App password**.
-2. Host the sender - pick ONE (full walkthrough in [google-cloud/email-function/README.md](google-cloud/email-function/README.md)):
-   - **Render (recommended, no CLI):** render.com → **New → Blueprint** →
-     select this repo → Apply. The `render.yaml` blueprint creates the free
-     `yuvenza-email` web service; then set `GMAIL_USER` +
-     `GMAIL_APP_PASSWORD` in its Environment tab and copy the generated
-     `EMAIL_SHARED_SECRET`.
-   - **Google Cloud Functions:**
-     ```bash
-     cd google-cloud/email-function
-     gcloud functions deploy yuvenza-send-confirmation --gen2 --runtime=nodejs20 \
-       --region=asia-south1 --source=. --entry-point=sendConfirmation \
-       --trigger-http --allow-unauthenticated \
-       --set-env-vars GMAIL_USER=...,FROM_NAME="Yuvenza",GMAIL_APP_PASSWORD=...,EMAIL_SHARED_SECRET=$(openssl rand -hex 32)
-     ```
-3. Put the service URL + the shared secret into `EMAIL_FUNCTION_URL` / `EMAIL_FUNCTION_SECRET` on Vercel and redeploy.
-4. Preview the template anytime: `node scripts/email-demo.mjs` → HTML + PDF in `~/Downloads`.
-
-Emails fire on every paid order (checkout, verify, webhook, mark-paid, comp) - idempotent, never double-sent, never blocking a payment. Gmail caps ~500 mails/day.
-
-### 5. Vercel deployment
-
-1. Import the repo, set the env vars above, deploy.
-2. Dashboard toggles (one time): sidebar → **Analytics** → Enable; sidebar → **Speed Insights** → Enable; Team Settings → **Alerts** → add a 5xx error-anomaly rule.
-3. Tracing and structured error logs work out of the box (`instrumentation.ts`); debug with `vercel logs --query '"yuvenza.request-error"' --since 1h`.
-
-**Two Vercel projects (optional):** the admin panel is fully isolated and can be hosted separately. Import the same repo twice; set `DEPLOY_TARGET=site` on the public project (all `/admin` routes 404) and `DEPLOY_TARGET=admin` on the panel project (`/` redirects to `/admin`, e.g. at `admin.yourdomain.com`). Unset = combined (local dev).
-
----
+```
+app/
+├── (site)/                 public pages
+├── (admin)/admin/          the panel, and its server actions
+├── api/                    checkout, verify, ticket, Razorpay webhook
+└── auth/callback/          where Google sends people back
+components/                 public parts, and admin/
+lib/
+├── checkout.ts, ticket.ts  prices and passes, as pure functions
+├── events/                 clash and capacity rules, shared by the page and the API
+├── razorpay/, security/    signatures, refunds, encryption
+├── rbac/                   permissions and server guards
+├── content/                queries, and the built-in fallback
+└── supabase/               browser, server and service clients
+supabase/migrations/        schema, policies, triggers
+google-cloud/email-function/  the email service
+tests/
+```
 
 ## Routes
 
@@ -185,116 +221,25 @@ Emails fire on every paid order (checkout, verify, webhook, mark-paid, comp) - i
 | `/api/ticket/[orderId]` | Signed QR pass issuing (paid orders, owner/admin only) |
 | `/api/webhooks/razorpay` | Authoritative payment status (signature verified) |
 
-## Admin panel sections
+## Security
 
-| Section | What you can do | Permission |
-| --- | --- | --- |
-| Dashboard | Counts, revenue, checked-in, recent orders | any role |
-| Work / Case studies | CRUD, publish, covers, search/filters | `content.*` |
-| Events | CRUD + schedule (date/time pickers), venue, capacity, image, details, rules | `content.*` |
-| Site sections | Hero, statement, pillars, quotes, stats, fest/countdown, **announcement banner** | `content.edit` |
-| Media library | Drag-drop uploads (progress, validation), alt text, folder filter | `media.*` |
-| Orders & payments | Search/filters, live summary cards, CSV export, **mark paid / refund / comp passes / resend email** | `payments.view` / `payments.manage` |
-| Gate check-in | Camera QR scanner, per-event check-in, undo, per-event counts | `checkin.verify` |
-| Users | Search, role filter, invite, assign roles, deactivate, CSV export | `users.manage` |
-| Roles & permissions | Create roles, toggle granular permissions | `roles.manage` (super admin) |
-| Settings | Site info, contact email, registration domain + **close date**, encrypted Razorpay keys | `settings.manage` / `payments.manage` |
+- **Prices** are worked out on the server from the database. Razorpay signatures are compared in constant time.
+- **Passes** hold an order id and an HMAC. The scanner looks the order up, so a copied or home-made QR gets nobody in twice.
+- **Roles** are checked in the page, in the server action and by Postgres. Hiding a button is never the only lock.
+- **Razorpay keys** are encrypted with AES-256-GCM, in a table no signed-in user can read.
+- **The email domain** is enforced by a database trigger, not just the sign-in page.
+- **Limits:** checkout, verify and ticket routes are rate limited per IP address, and CSV exports are safe to open in Excel.
 
-Default roles: `super_admin` (everything, incl. future permissions), `admin`, `editor`, `viewer` - full matrix in [docs/SETUP.md](docs/SETUP.md). Enforcement is layered: UI → server guards → Postgres RLS + triggers.
+## Deployment
 
-## Fest-day runbook
+Import the repo in Vercel, add the variables from `.env.example`, and run `supabase/apply_all.sql` in a new Supabase project. The email service has a Render blueprint in `render.yaml`. To host the panel on its own domain, import the repo twice and set `DEPLOY_TARGET` to `site` and `admin`.
 
-1. Create a **gate_staff** role (Roles & permissions → new role → only `checkin.verify`) and invite volunteers with it - they can scan but never see revenue or attendee exports.
-2. Volunteers open **`/admin/checkin`** on their phones, pick their gate's event, tap "Open camera scanner". Green beep = in, amber = already scanned at this event (re-use warning + undo button), low buzz = invalid/not paid/not registered for this gate.
-3. Front desk (someone with `payments.manage`): **Mark paid** for verified-but-stuck payments, **comp passes** for judges/guests, **Refund** for cancellations (real Razorpay refund; slot released automatically).
-4. Announcements ("gates delayed to 10 AM"): Admin → Site sections → Announcement banner - shows on every public page instantly.
-5. Attendee lists: Orders & payments → filter by event → **Export CSV**.
+## Docs
 
----
-
-## Project structure
-
-```
-app/
-  (site)/            public site (own root layout: webflow.css + globals.css + brand fonts)
-    page.tsx  events/  events/[slug]/  registration/  work/  about/  legal/
-    opengraph-image.tsx   [...rest]/ (global 404)
-  (admin)/           admin panel (own root layout: ONLY admin.css, system fonts)
-    admin/(panel)/   dashboard, work, events, content, media, payments, checkin, users, roles, settings
-    admin/actions/   server actions (auth, content, media, payments, tickets, users, roles, settings)
-    admin/login/  admin/not-configured/
-  api/               checkout, ticket, webhook route handlers
-  auth/callback/     Google OAuth landing
-components/          public components + components/admin/* (scanner, uploader, tables…)
-lib/
-  content/           types, Supabase queries, static fallback (mirrors seed.sql)
-  supabase/          browser/server/service clients, DB types, pagination helper
-  rbac/              permission catalog + server guards (30s identity cache; RLS is the anchor)
-  razorpay/          credentials (encrypted-at-rest), orders, refunds, signature verification
-  events/            clash + capacity rules (shared by UI and API - never fork)
-  email/  security/  hooks/  ticket.ts  checkout.ts  csv.ts  rateLimit.ts  env.ts
-supabase/
-  migrations/        0001..0007 (schema, RLS, triggers, storage, realtime)
-  seed.sql  apply_all.sql
-google-cloud/email-function/   Nodemailer + Gmail Cloud Function (own README)
-instrumentation.ts   tracing + structured production error logs
-middleware.ts        /admin session guard + DEPLOY_TARGET routing
-tests/               vitest (crypto, tickets, RBAC, checkout, clash, capacity, domain)
-docs/SETUP.md        the full operator manual
-docs/EMAIL.md        confirmation emails on Render, step by step
-```
-
-
----
-
-## Security model (summary)
-
-- **Money**: totals recomputed server-side; amounts in paise in the DB; Razorpay signatures verified with a timing-safe HMAC; webhook signature-checked and idempotent.
-- **Tickets**: QR payloads are server-signed (key derived from `APP_ENCRYPTION_KEY`); the browser never constructs one; verification + check-in are atomic.
-- **Secrets**: Razorpay credentials AES-256-GCM encrypted in a table with RLS on and **no** policies (service-role only).
-- **RBAC**: every page/action/route checks permissions server-side, and Postgres RLS + triggers re-check independently - hiding a button is never the only defence.
-- **Visitors vs admins**: Google sign-ups get no admin role and are bounced from `/admin`; the domain restriction is a database trigger, not a UI hint.
-- **Abuse**: per-IP rate limits on checkout/verify/ticket APIs; search inputs sanitized against filter-syntax injection; CSV exports guarded against formula injection.
-
-## Editing content & conventions
-
-- All content is editable at `/admin` (see table above). Without Supabase the site renders `lib/content/fallback.ts` - keep it in sync with `supabase/seed.sql`.
-- **No en/em dashes in public copy** - commas, full stops or `·`.
-- Accent letters in display headings: write `*x*` (`.f-span`) or `*_x*` (spaced) in admin-edited text; in JSX use `<span className="f-span">`.
-
-## Design system
-
-Ink `#1D1D1B` on paper `#CDC6BE`. Display type **Canopee**, body **Editorial New**, numerals/accents **Domaine Display**, wordmark **UnifrakturMaguntia**. Fluid `clamp()`/`vw` sizing, hairline rules, stamp + ripped paper motifs. Public CSS lives in `app/globals.css` (namespaced blocks: `.ho-` home, `.evx-` events showcase, `.evd-` event detail, `.ev-` registration, `.wk-`/`.cs-` work, `.ab-` about); the admin panel uses only `app/(admin)/admin.css` (`adm-` prefix, system fonts).
-
-## Troubleshooting
-
-| Symptom | Fix |
-| --- | --- |
-| `/admin` says "not configured" | Supabase env vars missing - check `.env.local`, restart dev server |
-| Sign-in with Google fails instantly | Provider not enabled in Supabase, or redirect URI mismatch in Google Cloud |
-| "Only @citchennai.net accounts can register" | Working as intended; change the domain in Admin → Settings → Registration |
-| Checkout says demo mode | No Razorpay keys in Admin → Settings (or env) |
-| No confirmation emails | `EMAIL_FUNCTION_URL`/`SECRET` unset, or check the Cloud Function logs; use "Resend email" per order |
-| QR pass won't load | Order not paid yet, or `APP_ENCRYPTION_KEY` missing/different on this deployment |
-| Live slots not updating | Migration `0004` not applied (it adds the Realtime publication) |
-| Admin slow | Move the Supabase project to a nearby region; the identity guard is already latency-tuned |
-| `ChunkLoadError` locally | Two Next processes fought over `.next` - kill both, `rm -rf .next`, rebuild |
-
-## Before going live
-
-- [ ] Apply all migrations (`supabase/apply_all.sql` fresh, or `0002`–`0007` on the existing DB) and promote your super admin.
-- [ ] Set every env var on Vercel (table above) - same `APP_ENCRYPTION_KEY` everywhere.
-- [ ] Enable the Google provider; add your production domain to the Google OAuth client.
-- [ ] Enter live Razorpay keys in Admin → Settings; point the webhook at production; do one real ₹1 test end-to-end (pay → email → QR → scan → refund).
-- [ ] Deploy the email function and set its env vars.
-- [ ] Enable Analytics + Speed Insights; add a 5xx alert rule.
-- [ ] Set the registration close date, venues, capacities, images and rules per event.
-- [ ] Create the gate_staff role and brief volunteers on `/admin/checkin`.
-- [ ] Upload real photography via Admin → Media.
-- [ ] Verify Supabase backups/PITR are enabled for fest week.
-- [ ] Confirm licensing for the bundled typefaces (see Credits).
-
----
+- [Setting it up](docs/GETTING-STARTED.md): every key, step by step, and a checklist before going live
+- [Running it](docs/OPERATIONS.md): the admin panel, fest day, and fixes for common problems
+- [Full reference](docs/SETUP.md): roles, live slots, payments and monitoring in detail
+- [Confirmation emails](docs/EMAIL.md)
 
 ## Credits and third party assets
 
